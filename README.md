@@ -1,297 +1,307 @@
 # Smart Retail AI
 
-A local end-to-end portfolio project combining retail demand forecasting, inventory reorder recommendations, Hugging Face NLP, Gemini tool calling, RAG, PostgreSQL/pgvector, FastAPI and Streamlit.
+An end-to-end retail decision-support application that combines sales analytics, machine learning, inventory planning, retrieval-augmented generation (RAG), and natural language processing. It helps a store manager understand sales trends, anticipate demand, plan stock replenishment, search internal policies, and analyze customer feedback through a single dashboard.
 
-> **Important:** The included sales data is synthetic and generated for development/testing. Forecasts are educational estimates, not real purchasing advice.
+> **Dataset:** The application uses synthetic retail data for 12 products, containing 8,760 daily sales records. Forecasts and recommendations demonstrate the system's functionality and are not validated for real-world purchasing decisions.
 
 ## Features
 
-- Seed 12 sample retail products and two years of daily synthetic sales.
-- Train and compare XGBoost and LightGBM using a chronological holdout window.
-- Forecast product demand recursively for 1–30 days.
-- Recommend reorder quantities using predicted demand during lead time plus safety stock.
-- Explain an individual next-day prediction with SHAP feature contributions.
-- Upload PDF, DOCX, TXT and Markdown documents; extract, chunk and embed them with Sentence Transformers.
-- Store 384-dimensional embeddings in PostgreSQL with pgvector and retrieve relevant chunks by cosine distance.
-- Ask a Gemini-powered retail copilot questions. The model can call allow-listed tools for inventory, demand forecasts, top-selling products and policy-document retrieval.
-- Analyze customer review sentiment with a Hugging Face DistilBERT model.
-- Explore metrics and forecasts in a Streamlit dashboard.
+| Module | Functionality |
+| --- | --- |
+| Sales dashboard | Displays key retail metrics, revenue, sales trends, and low-stock indicators. |
+| Demand forecasting | Compares XGBoost and LightGBM models and predicts product-level demand for 1–30 days. Includes SHAP-based explanations for next-day forecasts. |
+| Inventory optimization | Estimates demand during supplier lead time and recommends replenishment quantities using current inventory and safety stock. |
+| AI retail assistant | Uses Gemini function calling to retrieve inventory information, sales rankings, forecasts, and relevant policy documents. |
+| Knowledge base (RAG) | Indexes PDF, DOCX, TXT, and Markdown documents and retrieves relevant passages using semantic similarity. |
+| Review analysis | Classifies customer feedback as positive or negative using a pretrained DistilBERT sentiment model. |
 
-## 1. Prerequisites
+## Technology stack
 
-Install these before starting:
+| Layer | Technologies |
+| --- | --- |
+| Frontend | Streamlit |
+| Backend API | Python, FastAPI, Uvicorn |
+| Database | PostgreSQL, pgvector, SQLAlchemy |
+| Forecasting | XGBoost, LightGBM, pandas, scikit-learn, SHAP |
+| Generative AI | Google Gemini SDK, function calling |
+| Semantic search | Sentence Transformers (all-MiniLM-L6-v2), pgvector |
+| Sentiment analysis | Hugging Face Transformers, DistilBERT, PyTorch |
+| Infrastructure and testing | Docker Compose, pytest |
 
-1. **Python 3.11** (recommended; add Python to PATH during installation).
-2. **Docker Desktop** for Windows, with Docker Compose enabled.
-3. **Git** (optional, only if you want to put the project in a repository).
-4. A **Gemini API key** from Google AI Studio for the conversational agent. The forecasting, dashboard, document indexing and sentiment endpoints can be used without a Gemini key.
+## System architecture and workflow
 
-The first run downloads the Sentence Transformers embedding model and the DistilBERT sentiment model from Hugging Face. Internet access is needed for those downloads. CPU execution is supported; a GPU is not required.
+```mermaid
+flowchart TD
+    seed["Synthetic retail data"] --> db[("PostgreSQL + pgvector")]
+    db --> feat["Feature engineering"]
+    feat --> train["Train XGBoost and LightGBM"]
+    train --> eval["Chronological validation: MAE, RMSE, WAPE"]
+    eval --> model["Saved forecasting model"]
 
-## 2. Create the Python environment (Windows PowerShell)
+    user["Store manager"] --> ui["Streamlit dashboard"]
+    ui <--> api["FastAPI backend"]
 
-Open PowerShell in the `smart-retail-ai` project folder:
+    api --> db
+    api --> fc["Demand forecast service"]
+    model --> fc
+    fc --> inv["Reorder recommendations"]
+    db --> inv
+
+    api --> rag["Document indexing and retrieval"]
+    rag <--> db
+
+    api <--> agent["Gemini retail assistant"]
+    agent --> tools["Allow-listed read-only tools"]
+    tools --> db
+    tools --> fc
+    tools --> rag
+
+    api --> nlp["DistilBERT sentiment analysis"]
+```
+
+### End-to-end data flow
+
+1. **Data ingestion:** Generate historical sales, product catalog, and inventory records, then store them in PostgreSQL.
+2. **Feature engineering:** Transform historical sales into model inputs, including lagged sales (1, 7, 14, and 28 days), rolling averages, and calendar features.
+3. **Model training:** Train XGBoost and LightGBM on historical observations. Evaluate both on the latest 30 calendar days and select the model with the lowest MAE.
+4. **Forecasting:** Load the selected model and predict daily demand recursively for the requested product and forecast horizon.
+5. **Inventory planning:** Combine forecast demand over the supplier lead time with safety stock and available inventory to determine replenishment requirements.
+6. **Knowledge retrieval:** Extract text from uploaded documents, split it into chunks, generate 384-dimensional embeddings, and store them in pgvector. Retrieve relevant chunks by cosine distance.
+7. **AI assistance:** Gemini selects approved backend functions based on the manager's question. The backend executes the functions and returns the resulting data so the model can formulate a grounded answer.
+8. **Review analysis:** Pass customer review text to a pretrained DistilBERT classifier to estimate sentiment and confidence.
+
+The FastAPI backend exposes these services through REST endpoints. Streamlit provides the interface for querying and visualizing their results.
+
+## Demand forecasting and evaluation
+
+The forecasting task is formulated as supervised regression using a global model trained across the 12 demo products. A chronological split is used instead of a random train/test split to respect temporal ordering.
+
+Results from a local training run on the synthetic dataset:
+
+| Model | MAE (units) ↓ | RMSE (units) ↓ | WAPE (%) ↓ |
+| --- | ---: | ---: | ---: |
+| XGBoost | 3.0527 | 4.3463 | 11.7097 |
+| LightGBM | **3.0523** | **4.2991** | **11.7085** |
+
+LightGBM was selected by the training pipeline because it achieved the lowest MAE in this run. The difference between the two models is small; these results should not be interpreted as evidence of superiority on real retail data.
+
+- **MAE:** Average absolute difference between actual and predicted sales.
+- **RMSE:** Measures prediction error while giving larger errors greater weight.
+- **WAPE:** Total absolute error expressed as a percentage of total actual demand.
+
+An optional PatchTST time-series Transformer experiment is available for further comparison; it is not used by the live forecast endpoint.
+
+## Inventory optimization
+
+The system calculates reorder requirements using forecast demand, lead time, safety stock, and current stock:
+
+```text
+Reorder point = Forecast demand during lead time + Safety stock
+
+Recommended order quantity = max(0, Reorder point - Current stock)
+```
+
+If inventory falls below the reorder point, the system recommends replenishment. These recommendations are intended as decision support and do not place orders automatically.
+
+## Knowledge base and AI assistant
+
+The retrieval-augmented generation pipeline works as follows:
+
+```mermaid
+flowchart LR
+    doc["Upload document"] --> chunk["Extract and chunk text"]
+    chunk --> emb["Generate embeddings"]
+    emb --> store[("pgvector")]
+    q["User question"] --> qe["Embed query"]
+    qe --> search["Similarity search"]
+    store --> search
+    search --> context["Relevant document chunks"]
+    context --> llm["Gemini"]
+    llm --> answer["Grounded response"]
+```
+
+The Gemini assistant also retrieves structured retail facts through four allow-listed functions:
+
+- `get_inventory` — retrieve stock levels, lead times, and safety stock.
+- `forecast_demand` — request product demand forecasts.
+- `get_top_selling_products` — retrieve products ranked by units sold.
+- `search_policy_docs` — retrieve relevant passages from indexed documents.
+
+The Knowledge Base tab can be used for document search without a Gemini API key. Gemini is required to generate conversational assistant responses.
+
+## Getting started
+
+### Prerequisites
+
+- Python 3.11
+- Docker Desktop with Docker Compose
+- Git
+- Internet access for the initial dependency and pretrained-model downloads
+- A Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey) (required only for the AI assistant)
+
+The current version has been tested locally on an Apple Silicon MacBook Air. Windows instructions are included, but the latest revision has not been retested on Windows.
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/yashgjrn/Smart-Retail-AI.git
+cd Smart-Retail-AI
+```
+
+### 2. Create and activate a virtual environment
+
+**macOS (Terminal)**
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+```
+
+**Windows (PowerShell)**
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
+```
+
+Install dependencies on either operating system:
+
+```bash
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-If PowerShell blocks activation, run this once in the current PowerShell window:
+### 3. Configure the environment
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
+Create a local environment file using the supplied template.
+
+**macOS**
+
+```bash
+cp .env.example .env
 ```
 
-If you use Command Prompt instead:
-
-```bat
-py -3.11 -m venv .venv
-.venv\Scripts\activate.bat
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-## 3. Configure environment variables
-
-Copy `.env.example` to `.env`:
+**Windows (PowerShell)**
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Open `.env` and set `GEMINI_API_KEY` to your private key. Do not commit `.env` to GitHub. Keep `DATABASE_URL` as shown if you use the included Docker Compose database.
+Open `.env`, configure `GEMINI_API_KEY` if using the AI assistant, and select a Gemini model supported by your API key through `GEMINI_MODEL`. Keep the default database configuration when using the included Docker Compose setup.
 
-`GEMINI_MODEL` is configurable. The example uses `gemini-3.5-flash-lite`; model availability can change, so update this one setting if your Google AI Studio project exposes a different supported model.
+Never commit `.env` or API keys to version control.
 
-## 4. Start PostgreSQL with pgvector
+### 4. Start the database
 
-Make sure Docker Desktop is running, then run:
+Open Docker Desktop and run:
 
-```powershell
+```bash
 docker compose up -d db
 docker compose ps
 ```
 
-Wait until the database reports healthy. The database is available at `localhost:5432` with the credentials in `docker-compose.yml`.
+Wait for the PostgreSQL container to report a healthy status. The included database image supports the pgvector extension.
 
-## 5. Create tables and insert demo data
+### 5. Seed the database and train the models
 
-From the project root, with `.venv` activated:
+Run from the project root with the virtual environment activated:
 
-```powershell
+```bash
 python -m backend.seed
-```
-
-This command enables the pgvector extension, creates database tables, and inserts 12 products plus approximately 8,760 daily sales records. It is safe to run again: it skips insertion if products already exist.
-
-## 6. Train the ML models
-
-```powershell
 python -m backend.scripts.train_models
 ```
 
-The script:
+This creates the demo records, trains both forecasting models, evaluates their performance, and saves the model artifacts locally under `artifacts/`.
 
-1. Loads daily sales from PostgreSQL.
-2. Creates lag features (1, 7, 14 and 28 days), rolling means and calendar features.
-3. Uses the most recent 30 calendar days as a chronological holdout set.
-4. Trains XGBoost and LightGBM.
-5. Reports MAE, RMSE and WAPE for both models.
-6. Saves both models and selects the lower-MAE model for forecasting.
+### 6. Start the FastAPI backend
 
-Model files are saved under `artifacts/`. The `artifacts/` folder is generated locally and is not committed by default.
+In the first terminal, with the virtual environment activated:
 
-### Optional: train a Hugging Face PatchTST time-series Transformer
-
-After the core XGBoost/LightGBM baseline works, run:
-
-```powershell
-python -m backend.scripts.train_patchtst
+```bash
+python -m uvicorn backend.main:app
 ```
 
-This optional experiment trains `PatchTSTForPrediction` from scratch on 64-day context windows to predict the next 7 days. It saves the model and validation MAE/RMSE under `artifacts/patchtst_retail/`. It is deliberately not wired into the production forecast endpoint: the demo data is synthetic, and this Transformer must be benchmarked against the tabular models using the same real-data backtest before selecting it.
+- Backend: http://127.0.0.1:8000
+- Interactive API documentation: http://127.0.0.1:8000/docs
+- Health endpoint: http://127.0.0.1:8000/health
 
-## 7. Start the FastAPI backend
+Keep the backend terminal running.
 
-In terminal 1:
+### 7. Start the Streamlit frontend
 
-```powershell
-uvicorn backend.main:app --reload
-```
+Open a second terminal in the project directory, activate the virtual environment as described in Step 2, and run:
 
-Open:
-
-- API root: http://127.0.0.1:8000
-- Swagger API documentation: http://127.0.0.1:8000/docs
-- Health check: http://127.0.0.1:8000/health
-
-The backend creates/validates database tables at startup. Keep this terminal running.
-
-## 8. Start the Streamlit dashboard
-
-Open terminal 2 in the same project folder, activate the same virtual environment, and run:
-
-```powershell
-.\.venv\Scripts\Activate.ps1
+```bash
 streamlit run frontend/app.py
 ```
 
-Streamlit normally opens http://localhost:8501 automatically.
+Open http://localhost:8501 to use the application.
 
-## 9. Try the application
+For subsequent sessions, start Docker Desktop, the database container, the backend, and the frontend. Seeding and training are only necessary when initializing or refreshing the database and models.
 
-### Demand forecast
+## Try the application
 
-1. Open the **Demand Forecast** tab.
-2. Select a product.
-3. Choose 1–30 forecast days.
-4. Click **Generate forecast**.
+- **Overview:** Explore the store's sales, revenue, and product metrics.
+- **Demand Forecast:** Select Whole Milk 1L and generate a seven-day forecast.
+- **Inventory:** Refresh the reorder recommendations and compare current stock with each product's reorder point.
+- **Knowledge Base:** Upload `data/demo_docs/inventory_policy.txt`, index it, and search for the store's reorder policy.
+- **AI Assistant:** Ask "Which products sold the most units over the last 30 days?" or "What is the expected demand for Whole Milk 1L over the next seven days?"
+- **Review Analysis:** Enter a positive or negative customer review and inspect the predicted sentiment.
 
-### Inventory optimization
-
-Open the **Inventory** tab and click **Refresh recommendations**. The reorder quantity is calculated as:
-
-`max(0, forecast demand during supplier lead time + safety stock - current stock)`
-
-### RAG knowledge base
-
-1. Open **Knowledge Base**.
-2. Upload `data/demo_docs/inventory_policy.txt` (or a PDF/DOCX/TXT/MD file).
-3. Click **Index document**.
-4. Ask a semantic search question such as: `How should the store calculate its reorder point?`
-
-The first embedding request downloads `sentence-transformers/all-MiniLM-L6-v2`.
-
-### Gemini retail assistant
-
-After adding a valid `GEMINI_API_KEY`, open **AI Assistant** and try:
-
-- `Which products have the lowest stock?`
-- `Forecast demand for Whole Milk 1L for the next 7 days.`
-- `What were the top-selling products over the last 30 days?`
-- `What does the inventory policy say about reorder planning?`
-
-The assistant uses function calling to select from the backend's allow-listed read-only tools. The policy search tool retrieves relevant chunks from pgvector before the LLM writes its answer.
-
-### Review sentiment
-
-Open **Review Analysis** and enter a review, for example:
-
-`The product quality is great, but delivery was very slow.`
-
-The first call downloads the DistilBERT sentiment model. The base model is a general positive/negative classifier; it does not perform aspect-based sentiment extraction.
-
-## 10. Useful API endpoints
+## API overview
 
 | Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/health` | Backend health |
-| GET | `/api/products` | Product list |
-| GET | `/api/dashboard/summary` | Dashboard KPIs |
-| GET | `/api/sales/trend?days=30` | Daily sales trend |
-| GET | `/api/forecast?days=7&product_id=1` | Demand forecast |
-| GET | `/api/forecast/explain?product_id=1` | SHAP explanation for the next-day prediction |
-| GET | `/api/inventory/recommendations` | Reorder recommendations |
-| POST | `/api/documents/upload` | Index a PDF/DOCX/TXT/MD file |
-| POST | `/api/documents/search` | Semantic document retrieval |
-| POST | `/api/chat` | Gemini agent with tools |
-| POST | `/api/reviews/analyze` | DistilBERT sentiment |
+| --- | --- | --- |
+| GET | `/health` | Check backend status |
+| GET | `/api/products` | List products |
+| GET | `/api/dashboard/summary` | Retail dashboard metrics |
+| GET | `/api/sales/trend?days=30` | Sales trend |
+| GET | `/api/forecast?days=7&product_id=1` | Generate demand forecast |
+| GET | `/api/forecast/explain?product_id=1` | Explain next-day prediction with SHAP |
+| GET | `/api/inventory/recommendations` | Get inventory recommendations |
+| POST | `/api/documents/upload` | Index a document |
+| POST | `/api/documents/search` | Retrieve relevant document chunks |
+| POST | `/api/chat` | Ask the AI assistant |
+| POST | `/api/reviews/analyze` | Classify review sentiment |
 
-## 11. Troubleshooting
+## Project structure
 
-### `docker` is not recognized
-Install/start Docker Desktop, close and reopen PowerShell, then run `docker --version`.
-
-### Database connection refused
-Run `docker compose ps`. If the database is stopped, run `docker compose up -d db`. Check that port 5432 is not already being used by another PostgreSQL service.
-
-### `CREATE EXTENSION vector` fails
-Confirm the Compose service uses `pgvector/pgvector:pg16`, not the standard `postgres` image. Then restart the database service.
-
-### Forecast endpoint says model files are missing
-Run `python -m backend.scripts.train_models` after seeding the database.
-
-### Gemini returns an API/model error
-Check that `GEMINI_API_KEY` is valid, billing/quota and API access are enabled as required, and `GEMINI_MODEL` names a model available to your API key. Restart FastAPI after editing `.env`.
-
-### Hugging Face model download fails
-Check your internet connection and retry. The first download can take time. You can pre-download the models while connected to the internet; later runs normally reuse the local Hugging Face cache.
-
-### Port 5432 is already in use
-Change the left side of the Compose port mapping to `5433:5432`, then update `DATABASE_URL` in `.env` to use port `5433`.
-
-## 12. Technical notes and honest limitations
-
-- The demo sales dataset is synthetic. It is designed to make the application runnable and to demonstrate the pipeline, not to prove real retail forecasting performance.
-- The API forecaster is a global tabular model trained across the sample products. It uses recursive multi-step predictions, so uncertainty accumulates as the horizon grows. PatchTST is an optional separate experiment and is not used by the live API forecast endpoint.
-- Promotions, holidays, product launches, stockouts, supplier constraints and external events are not fully modelled. Add these variables when using real data.
-- Demand forecasting is regression. It should be evaluated using a time-based split, MAE/RMSE and a scale-aware metric such as WAPE. Do not use random train/test splitting for time series.
-- The RAG collection stores document chunks and embeddings. It does not currently implement hybrid keyword/vector retrieval, reranking, access control or document-level deletion UI.
-- DistilBERT's default sentiment model only predicts positive/negative sentiment; it is not an aspect-based review classifier.
-- PatchTST is a possible advanced extension. It is intentionally not in the required startup path: first establish a reliable XGBoost/LightGBM baseline, then add and benchmark a time-series Transformer on real retail history.
-- The agent tools in this demo are read-only. They do not place orders, modify stock, or contact suppliers.
-
-## 13. Suggested improvements for a stronger portfolio version
-
-1. Replace generated data with real historical sales and add stockout-aware demand labels.
-2. Add holiday, price, promotion and weather features.
-3. Add a backtesting routine across multiple rolling time windows.
-4. Add SHAP explanations to compare why XGBoost/LightGBM forecast demand changes.
-5. Add hybrid retrieval (BM25 + vectors) and a reranker for RAG.
-6. Add role-based authentication, request logging, API tests and CI.
-7. Fine-tune or benchmark PatchTST against the tabular ML models using the same chronological test windows.
-
-## References
-
-- Google Gen AI Python SDK: https://googleapis.github.io/python-genai/
-- pgvector Python / SQLAlchemy: https://github.com/pgvector/pgvector-python
-- Hugging Face Transformers pipelines: https://huggingface.co/docs/transformers/en/main_classes/pipelines
-- Sentence Transformers: https://www.sbert.net/
-
-## macOS Setup (Apple Silicon)
-
-Tested on MacBook Air M2 with Python 3.11.
-
-### Installation
-
-```bash
-brew install python@3.11 libomp
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
+```text
+Smart-Retail-AI/
+├── backend/                   # API, database models and business logic
+│   ├── services/              # Forecasting, RAG, AI and NLP services
+│   ├── scripts/               # Model training scripts
+│   ├── config.py              # Application configuration
+│   ├── main.py                # FastAPI entry point
+│   └── seed.py                # Synthetic retail data generation
+├── frontend/
+│   └── app.py                 # Streamlit dashboard
+├── data/
+│   └── demo_docs/             # Sample policy documents
+├── tests/                     # Automated tests
+├── .env.example               # Environment configuration template
+├── .gitignore
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt
+└── README.md
 ```
 
-Install and start Docker Desktop for Apple Silicon.
-Configure your Gemini API key in .env.
+## Testing
 
-### Database and model training
+With the virtual environment activated, run:
 
 ```bash
-docker compose up -d db
-docker compose ps
-python -m backend.seed
-python -m backend.scripts.train_models
+python -m pytest tests/ -q
 ```
 
-### Start the application
+Both existing automated tests passed during local validation. The dashboard modules were also manually tested. This is a functional demonstration, not a comprehensive production acceptance test.
 
-Backend:
-```bash
-OMP_NUM_THREADS=1 python -m uvicorn backend.main:app
-```
+## Limitations and future improvements
 
-Frontend, in a separate terminal:
-```bash
-source .venv/bin/activate
-streamlit run frontend/app.py
-```
-
-Dashboard: http://localhost:8501
-
-### Compatibility improvements
-
+- **Synthetic data:** Validate the pipeline on real transaction data and incorporate promotions, holidays, stockouts, and supplier constraints.
+- **Recursive forecasts:** Errors may accumulate over longer horizons. Compare direct multi-horizon models and add prediction intervals.
+- **Inventory model:** Include open purchase orders, variable lead times, service-level targets, and ordering costs for more realistic replenishment decisions.
+- **AI assistant:** Function calling and document-based retrieval reduce hallucinations but do not eliminate them. Add systematic grounding and retrieval evaluations.
+- **Sentiment analysis:** The binary classifier does not distinguish mixed opinions about different aspects of a purchase. Aspect-based sentiment analysis would provide more actionable feedback.
+- **Deployment:** Add authentication, broader automated testing, monitoring, and continuous integration before real-world use.
